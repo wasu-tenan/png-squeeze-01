@@ -23,15 +23,19 @@ Entry for make.fun competition `png-squeeze-01-run-20261127` (ref `2mmz0hmg`).
    weighed by zlib level 4 over the preceding 32 KiB); keep the form and
    filter whose zlib level-6 stream is smallest.
 4. **Compress** — a from-scratch optimal-parsing DEFLATE (`deflate.ts`):
-   hash-chain match finding (longest + closest match per position, two-tier
-   chain walk), shortest-path parsing over the cached matches, two passes
-   with rebuilt Huffman code lengths, block splitting (~16 KiB blocks with a
-   greedy merge pass), dynamic or fixed Huffman per block. The winner
-   between that stream and zlib level 9 is written out.
+   hash-chain match finding (four options per position: longest, closest,
+   longest within 4 KiB, longest within 256 bytes; two-tier chain walk),
+   shortest-path parsing over the cached matches, two passes with rebuilt
+   Huffman code lengths, block splitting (~16 KiB blocks with a greedy merge
+   pass and split refinement at eighths), then each block re-parsed with
+   Huffman tables built from that block's own tokens, and the blocks
+   re-planned. Each block is written with dynamic or fixed Huffman codes,
+   whichever is smaller. The winner between that stream and zlib level 9 is
+   written out.
 
 Deterministic: no clock, no randomness, no environment-dependent variation —
 two runs on the same input write byte-identical outputs. The whole set runs
-in ~34 s on one CPU, inside the 60 s budget.
+in ~43 s on one CPU, inside the 60 s budget.
 
 ## Practice results
 
@@ -39,17 +43,18 @@ Scored with the kit's scorer on the practice set:
 
 | instance | theme | bytes | scale | points |
 |----------|-------|-------|-------|--------|
-| i001 | flat | 12,232 | 13,547 | 731 |
-| i002 | rich | 49,898 | 55,063 | 729 |
-| i003 | alpha | 97,420 | 107,892 | 731 |
-| i004 | grey | 98,649 | 110,521 | 738 |
-| i005 | flat | 16,512 | 18,669 | 744 |
-| i006 | rich | 167,593 | 185,295 | 730 |
-| i007 | alpha | 59,784 | 64,285 | 713 |
-| i008 | grey | 24,207 | 26,807 | 731 |
+| i001 | flat | 12,040 | 13,547 | 741 |
+| i002 | rich | 49,646 | 55,063 | 732 |
+| i003 | alpha | 96,415 | 107,892 | 738 |
+| i004 | grey | 97,251 | 110,521 | 747 |
+| i005 | flat | 16,306 | 18,669 | 751 |
+| i006 | rich | 164,956 | 185,295 | 740 |
+| i007 | alpha | 59,405 | 64,285 | 717 |
+| i008 | grey | 23,989 | 26,807 | 737 |
 
-**Practice score: 731,113 / 1,000,000** (house baseline fixed-paeth: 420,399).
-All 8 instances exact, all answered in the stated format.
+**Practice score: 737,780 / 1,000,000** (v1: 731,113; house baseline
+fixed-paeth: 420,399). All 8 instances exact, all answered in the stated
+format.
 
 ## Run locally
 

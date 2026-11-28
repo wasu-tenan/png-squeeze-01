@@ -9,15 +9,19 @@
 // my own understanding of those algorithms.
 //
 // Strategy:
-//   1. One sequential pass walks a hash chain at every position, caching the
-//      longest match (length, distance) per position.
+//   1. One sequential pass walks a hash chain at every position, caching
+//      four match options per position (longest, closest, longest within
+//      4 KiB, longest within 256 bytes).
 //   2. A shortest-path dynamic program over those cached matches, first with
 //      fixed-Huffman costs, then re-run with code lengths rebuilt from the
 //      first pass's token statistics, picks the token stream.
 //   3. The token stream is split into blocks (target ~128 KiB of input each);
 //      neighbouring blocks are merged when the merged Huffman tables are
 //      cheaper; each block is written with dynamic or fixed Huffman codes,
-//      whichever is smaller.
+//      whichever is smaller. Each block is then re-parsed with Huffman
+//      tables built from that block's own tokens (two iterations), keeping
+//      the re-parse only when its exact block cost is lower, and the blocks
+//      are re-planned over the new token stream.
 //   4. The result is wrapped as a zlib stream (header 0x78 0xDA + Adler-32).
 //
 // Deterministic: no clock, no environment, no randomness — the same input
@@ -318,34 +322,37 @@ function matchLength(d, a, b, maxLen) {
   return len;
 }
 
-// Shortest-path parse of data[0..n) with the given per-symbol bit costs.
-// cacheLen/cacheDist hold the longest match per position (filled by the
-// caller during the first pass; reused on later passes). Returns tokens
+// Shortest-path parse of data[start..end) with the given per-symbol bit
+// costs. cacheLen/cacheDist hold the longest match per position (filled by
+// the caller during the first pass; reused on later passes). Returns tokens
 // as parallel arrays: tokLit (literal byte, or -1), tokLen (0 = literal,
 // else match length), tokDist (match distance). Also returns the symbol
 // frequencies of the token stream.
-function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, cacheLen2 = null, cacheDist2 = null) {
-  const cost = new Float64Array(n + 1);
+function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, cacheLen2 = null, cacheDist2 = null, cacheLen3 = null, cacheDist3 = null, cacheLen4 = null, cacheDist4 = null, start = 0, end = n) {
+  const m = end - start;
+  const cost = new Float64Array(m + 1);
   cost.fill(Infinity);
   cost[0] = 0;
-  const chLen = new Int32Array(n + 1); // token length ending at i (1 = literal)
-  const chDist = new Int32Array(n + 1);
-  for (let i = 0; i < n; i++) {
-    const ci = cost[i];
+  const chLen = new Int32Array(m + 1); // token length ending at i (1 = literal)
+  const chDist = new Int32Array(m + 1);
+  for (let i = start; i < end; i++) {
+    const ci = cost[i - start];
     if (ci === Infinity) continue;
     // Literal.
     const cl = ci + litCost[data[i]];
-    if (cl < cost[i + 1]) {
-      cost[i + 1] = cl;
-      chLen[i + 1] = 1;
-      chDist[i + 1] = 0;
+    if (cl < cost[i + 1 - start]) {
+      cost[i + 1 - start] = cl;
+      chLen[i + 1 - start] = 1;
+      chDist[i + 1 - start] = 0;
     }
     // Matches from the cache: the longest match, and (when different)
     // the closest match. Each distance offers its length options.
-    for (let m = 0; m < 2; m++) {
-      const ml = m === 0 ? cacheLen[i] : cacheLen2 !== null ? cacheLen2[i] : 0;
+    // A match may not run past the end of the parsed range.
+    for (let mm = 0; mm < 4; mm++) {
+      const ml0 = mm === 0 ? cacheLen[i] : mm === 1 ? (cacheLen2 !== null ? cacheLen2[i] : 0) : mm === 2 ? (cacheLen3 !== null ? cacheLen3[i] : 0) : (cacheLen4 !== null ? cacheLen4[i] : 0);
+      const ml = Math.min(ml0, end - i);
       if (ml < MIN_MATCH) continue;
-      const d = m === 0 ? cacheDist[i] : cacheDist2[i];
+      const d = mm === 0 ? cacheDist[i] : mm === 1 ? cacheDist2[i] : mm === 2 ? cacheDist3[i] : cacheDist4[i];
       const dsym = DIST_SYM[d];
       const dc = distCost[dsym] + DIST_SYM_EXTRA[d];
       const opts = MATCH_OPTS[ml];
@@ -353,7 +360,7 @@ function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, 
         const l = opts[k];
         const lsym = LEN_SYM[l];
         const c = ci + lenCost[lsym] + LEN_SYM_EXTRA[l] + dc;
-        const j = i + l;
+        const j = i + l - start;
         if (c < cost[j]) {
           cost[j] = c;
           chLen[j] = l;
@@ -363,13 +370,13 @@ function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, 
     }
   }
   // Reconstruct tokens backwards.
-  const tokLit = new Int32Array(n + 1);
-  const tokLen = new Int32Array(n + 1);
-  const tokDist = new Int32Array(n + 1);
+  const tokLit = new Int32Array(m + 1);
+  const tokLen = new Int32Array(m + 1);
+  const tokDist = new Int32Array(m + 1);
   let ntok = 0;
-  let i = n;
-  while (i > 0) {
-    const l = chLen[i];
+  let i = end;
+  while (i > start) {
+    const l = chLen[i - start];
     if (l === 1) {
       tokLit[ntok] = data[i - 1];
       tokLen[ntok] = 0;
@@ -377,7 +384,7 @@ function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, 
     } else {
       tokLit[ntok] = -1;
       tokLen[ntok] = l;
-      tokDist[ntok] = chDist[i];
+      tokDist[ntok] = chDist[i - start];
     }
     ntok++;
     i -= l;
@@ -613,8 +620,11 @@ function deflateFixedLiterals(data) {
 
 /** Compress data with optimal parsing + dynamic Huffman; returns a zlib stream. */
 export function deflateOptimal(data) {
-  const tokens = parseTokens(data);
-  return emitTokens(data, tokens);
+  const n = data.length;
+  if (n < 8) return emitTokens(data, null);
+  const cache = buildMatchCache(data);
+  const tokens = parseTokens(data, cache);
+  return emitTokens(data, tokens, cache);
 }
 
 // Greedy (lazy) parse only, same Huffman/block machinery: for diagnosis
@@ -636,6 +646,14 @@ function buildMatchCache(data) {
   // once the distance code's bits are counted.
   const cacheLen2 = new Int16Array(n);
   const cacheDist2 = new Int32Array(n);
+  // Fourth option per position: the longest match at distance <= 256.
+  const cacheLen4 = new Int16Array(n);
+  const cacheDist4 = new Int32Array(n);
+  // Third option per position: the longest match at distance <= 4096.
+  // A medium-length match close by can beat both the longest (far, pricey
+  // distance code) and the closest (short) match once bits are counted.
+  const cacheLen3 = new Int16Array(n);
+  const cacheDist3 = new Int32Array(n);
   for (let i = 0; i + 2 < n; i++) {
     const h = hash3(data, i);
     prev[i] = head[h];
@@ -645,6 +663,10 @@ function buildMatchCache(data) {
     let bestDist = 0;
     let closeDist = 0;
     let closeLen = 0;
+    let cheapLen = 0;
+    let cheapDist = 0;
+    let nearLen = 0;
+    let nearDist = 0;
     let cand = prev[i];
     let steps = 0;
     const limit = i - WINDOW;
@@ -657,8 +679,9 @@ function buildMatchCache(data) {
     while (cand > limit && cand >= 0 && steps < tierLimit) {
       steps++;
       const dist = i - cand;
+      let len = -1;
       if (bestLen === 0 || data[cand + bestLen] === data[i + bestLen]) {
-        const len = matchLength(data, i, cand, maxLen);
+        len = matchLength(data, i, cand, maxLen);
         if (len >= MIN_MATCH && closeDist === 0) {
           closeDist = dist;
           closeLen = len;
@@ -667,6 +690,28 @@ function buildMatchCache(data) {
           bestLen = len;
           bestDist = dist;
           if (len >= maxLen) break;
+        }
+      }
+      if (dist <= 4096) {
+        if (len < 0) {
+          if (cheapLen === 0 || data[cand + cheapLen] === data[i + cheapLen]) {
+            len = matchLength(data, i, cand, maxLen);
+          }
+        }
+        if (len >= MIN_MATCH && len > cheapLen) {
+          cheapLen = len;
+          cheapDist = dist;
+        }
+      }
+      if (dist <= 256) {
+        if (len < 0) {
+          if (nearLen === 0 || data[cand + nearLen] === data[i + nearLen]) {
+            len = matchLength(data, i, cand, maxLen);
+          }
+        }
+        if (len >= MIN_MATCH && len > nearLen) {
+          nearLen = len;
+          nearDist = dist;
         }
       }
       if (steps === CHAIN_LIMIT && bestLen < 16) tierLimit = CHAIN_DEEP;
@@ -680,8 +725,16 @@ function buildMatchCache(data) {
       cacheLen2[i] = closeLen;
       cacheDist2[i] = closeDist;
     }
+    if (cheapLen >= MIN_MATCH && cheapDist !== bestDist && cheapDist !== closeDist) {
+      cacheLen3[i] = cheapLen;
+      cacheDist3[i] = cheapDist;
+    }
+    if (nearLen >= MIN_MATCH && nearDist !== bestDist && nearDist !== closeDist && nearDist !== cheapDist) {
+      cacheLen4[i] = nearLen;
+      cacheDist4[i] = nearDist;
+    }
   }
-  return { cacheLen, cacheDist, cacheLen2, cacheDist2 };
+  return { cacheLen, cacheDist, cacheLen2, cacheDist2, cacheLen3, cacheDist3, cacheLen4, cacheDist4 };
 }
 
 // Lazy greedy parse over the cached matches. Returns token arrays.
@@ -730,10 +783,10 @@ function parseGreedy(data) {
   return greedyTokens(data, cacheLen, cacheDist);
 }
 
-function parseTokens(data) {
+function parseTokens(data, cache) {
   const n = data.length;
   if (n < 8) return null; // handled by the fixed-literal path in emitTokens
-  const { cacheLen, cacheDist, cacheLen2, cacheDist2 } = buildMatchCache(data);
+  const { cacheLen, cacheDist, cacheLen2, cacheDist2, cacheLen3, cacheDist3, cacheLen4, cacheDist4 } = cache;
   // Cost model from a lazy greedy parse over the cached matches (cheap:
   // no chain walking), then two shortest-path passes: the second rebuilds
   // the code lengths from the first pass's tokens, so the costs match the
@@ -748,20 +801,93 @@ function parseTokens(data) {
     const distLen = buildLengths(freq.distFreq, 15);
     for (let s = 0; s < 288; s++) { litCost[s] = litLen[s]; lenCost[s] = litLen[s]; }
     for (let s = 0; s < 30; s++) distCost[s] = distLen[s];
-    freq = shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, cacheLen2, cacheDist2);
+    freq = shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, cacheLen2, cacheDist2, cacheLen3, cacheDist3, cacheLen4, cacheDist4);
   }
   return freq;
 }
 
-// Emit a token stream as a zlib stream (block split + merge + Huffman).
-function emitTokens(data, tokens) {
-  const n = data.length;
-  if (tokens === null) {
-    const raw = deflateFixedLiterals(data);
-    return wrapZlib(raw, data);
+// Symbol frequencies of the token range [a, b).
+function rangeFreqs(tokLit, tokLen, tokDist, a, b) {
+  const litFreq = new Int32Array(288);
+  const distFreq = new Int32Array(30);
+  for (let t = a; t < b; t++) {
+    if (tokLen[t] === 0) litFreq[tokLit[t]]++;
+    else {
+      litFreq[LEN_SYM[tokLen[t]]]++;
+      distFreq[DIST_SYM[tokDist[t]]]++;
+    }
   }
-  const { tokLit, tokLen, tokDist, ntok } = tokens;
+  litFreq[256]++;
+  return { litFreq, distFreq };
+}
 
+// Re-parse every block with Huffman tables built from that block's own
+// tokens (two iterations per block), keeping the re-parse only when its
+// exact block cost (dynamic or fixed) beats the block's current cost.
+// The global parse prices every block with the same tables, but a
+// screenshot's statistics change from region to region, so a block's own
+// tables price its tokens more accurately. Returns new token arrays.
+function reparseBlocks(data, cache, tokens, blocks, tokPos) {
+  const n = data.length;
+  const { tokLit, tokLen, tokDist } = tokens;
+  const { cacheLen, cacheDist, cacheLen2, cacheDist2, cacheLen3, cacheDist3, cacheLen4, cacheDist4 } = cache;
+  const outLit = [];
+  const outLen = [];
+  const outDist = [];
+  const litCost = new Float64Array(288);
+  const lenCost = new Float64Array(288);
+  const distCost = new Float64Array(30);
+  for (const blk of blocks) {
+    const a = blk.a;
+    const c = blk.c;
+    const start = tokPos[a];
+    const end = tokPos[c];
+    let keep = null;
+    if (c - a >= 8 && end - start >= 512) {
+      const curBits = blk.useDyn ? blk.dyn.bits : blk.fix;
+      let freq = rangeFreqs(tokLit, tokLen, tokDist, a, c);
+      let bestBits = curBits;
+      for (let it = 0; it < 2; it++) {
+        const litLen = buildLengths(freq.litFreq, 15);
+        const distLen = buildLengths(freq.distFreq, 15);
+        for (let s = 0; s < 288; s++) { litCost[s] = litLen[s]; lenCost[s] = litLen[s]; }
+        for (let s = 0; s < 30; s++) distCost[s] = distLen[s];
+        const p = shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, cacheLen2, cacheDist2, cacheLen3, cacheDist3, cacheLen4, cacheDist4, start, end);
+        const dyn = dynamicBlockInfo(p.tokLit, p.tokLen, p.tokDist, 0, p.ntok);
+        const fix = fixedBlockBits(p.tokLit, p.tokLen, p.tokDist, 0, p.ntok);
+        const bits = Math.min(dyn.bits, fix);
+        if (bits < bestBits) {
+          bestBits = bits;
+          keep = p;
+        }
+        freq = p;
+      }
+    }
+    if (keep !== null) {
+      for (let t = 0; t < keep.ntok; t++) {
+        outLit.push(keep.tokLit[t]);
+        outLen.push(keep.tokLen[t]);
+        outDist.push(keep.tokDist[t]);
+      }
+    } else {
+      for (let t = a; t < c; t++) {
+        outLit.push(tokLit[t]);
+        outLen.push(tokLen[t]);
+        outDist.push(tokDist[t]);
+      }
+    }
+  }
+  return {
+    tokLit: Int32Array.from(outLit),
+    tokLen: Int32Array.from(outLen),
+    tokDist: Int32Array.from(outDist),
+    ntok: outLit.length,
+  };
+}
+
+// Block planning for a token stream: split into ~16 KiB blocks, greedy
+// merge, then split refinement at eighths. Returns { blocks, tokPos }.
+function planBlocks(tokLit, tokLen, tokDist, ntok) {
   // Input offset of each token.
   const tokPos = new Int32Array(ntok + 1);
   for (let t = 0; t < ntok; t++) {
@@ -849,6 +975,34 @@ function emitTokens(data, tokens) {
     if (bestSplit !== null) {
       blocks.splice(b, 1, bestSplit.left, bestSplit.right);
     }
+  }
+  return { blocks, tokPos };
+}
+
+// Emit a token stream as a zlib stream (block split + merge + Huffman).
+function emitTokens(data, tokens, cache = null) {
+  const n = data.length;
+  if (tokens === null) {
+    const raw = deflateFixedLiterals(data);
+    return wrapZlib(raw, data);
+  }
+  let { tokLit, tokLen, tokDist, ntok } = tokens;
+
+  let planned = planBlocks(tokLit, tokLen, tokDist, ntok);
+  let blocks = planned.blocks;
+  let tokPos = planned.tokPos;
+  // Per-block re-parse with the block's own Huffman tables (only when the
+  // match cache is available, i.e. the optimal path), then re-plan the
+  // blocks over the new token stream.
+  if (cache !== null) {
+    const tokens2 = reparseBlocks(data, cache, tokens, blocks, tokPos);
+    planned = planBlocks(tokens2.tokLit, tokens2.tokLen, tokens2.tokDist, tokens2.ntok);
+    blocks = planned.blocks;
+    tokPos = planned.tokPos;
+    tokLit = tokens2.tokLit;
+    tokLen = tokens2.tokLen;
+    tokDist = tokens2.tokDist;
+    ntok = tokens2.ntok;
   }
 
   // Emit.
