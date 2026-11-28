@@ -18,24 +18,27 @@ Entry for make.fun competition `png-squeeze-01-run-20261127` (ref `2mmz0hmg`).
 2. **Reduce the colour form** — palette (≤256 colours, in count, luminance
    and adjacency order), grey, grey+alpha, RGB or RGBA, with a `tRNS` key when
    every non-opaque pixel is the same fully transparent colour.
-3. **Filter search** — per form, try fixed filters, minimum-sum, fewest
-   distinct byte pairs, and per-row brute force (each row's five filters
-   weighed by zlib level 4 over the preceding 32 KiB); keep the form and
-   filter whose zlib level-6 stream is smallest.
+3. **Filter search** — per form, try fixed filters 0 and 4, fewest distinct
+   byte pairs, and per-row brute force (each row's five filters weighed by
+   zlib level 4 over the preceding 32 KiB); keep the form and filter whose
+   zlib level-6 stream is smallest. The luminance palette ordering is tried
+   unfiltered only, the adjacent ordering unfiltered and brute-forced.
 4. **Compress** — a from-scratch optimal-parsing DEFLATE (`deflate.ts`):
    hash-chain match finding (four options per position: longest, closest,
-   longest within 4 KiB, longest within 256 bytes; two-tier chain walk),
-   shortest-path parsing over the cached matches, two passes with rebuilt
-   Huffman code lengths, block splitting (~16 KiB blocks with a greedy merge
-   pass and split refinement at eighths), then each block re-parsed with
-   Huffman tables built from that block's own tokens, and the blocks
-   re-planned. Each block is written with dynamic or fixed Huffman codes,
-   whichever is smaller. The winner between that stream and zlib level 9 is
-   written out.
+   longest within 4 KiB, longest within 256 bytes; two-tier chain walk that
+   stops early on a long close match), shortest-path parsing over the cached
+   matches (two passes with rebuilt Huffman code lengths and a precomputed
+   per-length cost table), block splitting (~16 KiB blocks with a greedy
+   merge pass and split refinement at eighths), then each block re-parsed
+   once with Huffman tables built from that block's own tokens, and the
+   blocks re-planned. Each block is written with dynamic or fixed Huffman
+   codes, whichever is smaller.
 
 Deterministic: no clock, no randomness, no environment-dependent variation —
-two runs on the same input write byte-identical outputs. The whole set runs
-in ~43 s on one CPU, inside the 60 s budget.
+two runs on the same input write byte-identical outputs (verified 28 Nov
+2026). The whole set runs in ~31 s on one CPU, inside the 60 s budget
+(v2 timed out on the grader at ~43.5 s local; v3 is the same quality core
+with the runtime cuts that keep it gradeable).
 
 ## Practice results
 
@@ -44,17 +47,18 @@ Scored with the kit's scorer on the practice set:
 | instance | theme | bytes | scale | points |
 |----------|-------|-------|-------|--------|
 | i001 | flat | 12,040 | 13,547 | 741 |
-| i002 | rich | 49,646 | 55,063 | 732 |
-| i003 | alpha | 96,415 | 107,892 | 738 |
-| i004 | grey | 97,251 | 110,521 | 747 |
-| i005 | flat | 16,306 | 18,669 | 751 |
-| i006 | rich | 164,956 | 185,295 | 740 |
-| i007 | alpha | 59,405 | 64,285 | 717 |
-| i008 | grey | 23,989 | 26,807 | 737 |
+| i002 | rich | 49,766 | 55,063 | 731 |
+| i003 | alpha | 96,670 | 107,892 | 736 |
+| i004 | grey | 97,353 | 110,521 | 746 |
+| i005 | flat | 16,406 | 18,669 | 747 |
+| i006 | rich | 165,471 | 185,295 | 738 |
+| i007 | alpha | 59,705 | 64,285 | 714 |
+| i008 | grey | 24,097 | 26,807 | 734 |
 
-**Practice score: 737,780 / 1,000,000** (v1: 731,113; house baseline
-fixed-paeth: 420,399). All 8 instances exact, all answered in the stated
-format.
+**Practice score: 735,922 / 1,000,000** (v1: 731,113; v2 practice:
+737,780, but v2 timed out on the grader; house baseline fixed-paeth:
+420,399). All 8 instances exact, all answered in the stated format.
+Runtime: ~31.2 s locally (two timed runs: 31,085 ms and 31,268 ms).
 
 ## Run locally
 

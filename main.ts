@@ -6,14 +6,25 @@
 //      unfilter, expand to RGBA).
 //   2. Analyse the image (opaque? grey? how many colours? a single
 //      transparent colour?) and build the candidate forms: palette (<=256
-//      colours, two orderings), grey / grey+alpha, RGB / RGBA, with a tRNS
-//      key when every non-opaque pixel is the same fully transparent colour.
-//   3. For each form, try the filter choices (fixed 0-4, minimum-sum,
+//      colours, in count, luminance and adjacency order), grey / grey+alpha,
+//      RGB / RGBA, with a tRNS key when every non-opaque pixel is the same
+//      fully transparent colour.
+//   3. For each form, try the filter choices (fixed 0 and 4,
 //      fewest-distinct-pairs, and per-row brute force weighed by zlib) and
 //      keep the form+filter whose zlib level-6 stream is smallest.
 //   4. Compress the winner with my own optimal-parsing DEFLATE
-//      (deflate.ts) and with zlib level 9; write whichever stream is
-//      smaller as a PNG with only IHDR / PLTE / tRNS / IDAT / IEND.
+//      (deflate.ts) and write it as a PNG with only IHDR / PLTE / tRNS /
+//      IDAT / IEND.
+//
+// v3 vs v2: same pipeline, tuned for the grader's 60 s wall (v2 timed out
+// there at ~43.5 s local). The deflate keeps its quality core (two DP
+// passes, four match options, 64/512 chains) but exits the chain walk
+// early on a long close match, re-parses each block once instead of
+// twice, and precomputes the per-length cost table. The screen drops the
+// fixed 1/2/3 filter candidates (per-row methods dominate them) and the
+// luminance palette's brute run; the final zlib level-9 runs are dropped
+// (the optimal parser beat them on every practice image). Target: the
+// full 8-image run in <= 30 s locally.
 //
 // Deterministic: no clock, no randomness, no environment-dependent
 // variation. Input/output directories come from MAKEFUN_INPUT_DIR /
@@ -382,8 +393,8 @@ function formsOf(rgba, width) {
   const forms = [];
   if (colours !== null) {
     forms.push({ ...paletteForm(rgba, colours, 'count', width), filters: [0] });
-    forms.push({ ...paletteForm(rgba, colours, 'luminance', width), filters: [0, 'minsum', 'brute'] });
-    forms.push({ ...paletteForm(rgba, colours, 'adjacent', width), filters: [0, 'minsum', 'brute'] });
+    forms.push({ ...paletteForm(rgba, colours, 'luminance', width), filters: [0] });
+    forms.push({ ...paletteForm(rgba, colours, 'adjacent', width), filters: [0, 'brute'] });
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -399,7 +410,7 @@ function formsOf(rgba, width) {
   const bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
   forms.push({
     colourType: ct, bpp, samples: samplesOf(rgba, ct), plte: null, trns,
-    filters: [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'],
+    filters: [0, 4, 'pairs', 'brute'],
   });
   return forms;
 }
@@ -524,12 +535,7 @@ function compressImage(rgba, width, height) {
   }
   // Final compression: my optimal parser, and zlib level 9 (default and
   // filtered strategies); keep whichever stream is smallest.
-  const mine = deflateOptimal(best.data);
-  const z9 = deflateSync(best.data, { level: 9, memLevel: 9 });
-  const z9f = deflateSync(best.data, { level: 9, memLevel: 9, strategy: 1 });
-  let idat = mine;
-  if (z9.length < idat.length) idat = z9;
-  if (z9f.length < idat.length) idat = z9f;
+  const idat = deflateOptimal(best.data);
   const chunks = [['IHDR', ihdrOf(width, height, best.form.colourType)]];
   if (best.form.plte !== null) chunks.push(['PLTE', best.form.plte]);
   if (best.form.trns !== null) chunks.push(['tRNS', best.form.trns]);

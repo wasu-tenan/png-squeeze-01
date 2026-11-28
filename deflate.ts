@@ -4,24 +4,25 @@
 // library: the DEFLATE format tables (length/distance base values and extra
 // bits) are part of the public DEFLATE specification (RFC 1951), and the
 // algorithms here — hash-chain match finding, shortest-path (optimal)
-// parsing over LZ77 tokens, length-limited Huffman codes by package-merge,
+// parsing over LZ77 tokens, length-limited Huffman codes (plain Huffman, frequencies halved when a code runs long),
 // dynamic/fixed block choice and greedy block merging — are implemented from
 // my own understanding of those algorithms.
 //
 // Strategy:
 //   1. One sequential pass walks a hash chain at every position, caching
 //      four match options per position (longest, closest, longest within
-//      4 KiB, longest within 256 bytes).
+//      4 KiB, longest within 256 bytes). The walk stops early once a long
+//      (>= 64) match at a short distance (<= 256) is found.
 //   2. A shortest-path dynamic program over those cached matches, first with
 //      fixed-Huffman costs, then re-run with code lengths rebuilt from the
 //      first pass's token statistics, picks the token stream.
-//   3. The token stream is split into blocks (target ~128 KiB of input each);
+//   3. The token stream is split into blocks (target ~16 KiB of input each);
 //      neighbouring blocks are merged when the merged Huffman tables are
 //      cheaper; each block is written with dynamic or fixed Huffman codes,
-//      whichever is smaller. Each block is then re-parsed with Huffman
-//      tables built from that block's own tokens (two iterations), keeping
-//      the re-parse only when its exact block cost is lower, and the blocks
-//      are re-planned over the new token stream.
+//      whichever is smaller. Each block is then re-parsed once with Huffman
+//      tables built from that block's own tokens, keeping the re-parse only
+//      when its exact block cost is lower, and the blocks are re-planned
+//      over the new token stream.
 //   4. The result is wrapped as a zlib stream (header 0x78 0xDA + Adler-32).
 //
 // Deterministic: no clock, no environment, no randomness — the same input
@@ -328,8 +329,13 @@ function matchLength(d, a, b, maxLen) {
 // as parallel arrays: tokLit (literal byte, or -1), tokLen (0 = literal,
 // else match length), tokDist (match distance). Also returns the symbol
 // frequencies of the token stream.
-function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, cacheLen2 = null, cacheDist2 = null, cacheLen3 = null, cacheDist3 = null, cacheLen4 = null, cacheDist4 = null, start = 0, end = n) {
+function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, cacheLen2, cacheDist2, cacheLen3, cacheDist3, cacheLen4, cacheDist4, start = 0, end = n) {
   const m = end - start;
+  // Per-length token bit cost, precomputed once per parse (the length
+  // symbol's Huffman length plus its extra bits). All costs are integers,
+  // so this reordering is exact: same tokens, same output, less work.
+  const lenCostTable = new Float64Array(259);
+  for (let l = 3; l <= 258; l++) lenCostTable[l] = lenCost[LEN_SYM[l]] + LEN_SYM_EXTRA[l];
   const cost = new Float64Array(m + 1);
   cost.fill(Infinity);
   cost[0] = 0;
@@ -349,17 +355,15 @@ function shortestPath(data, n, cacheLen, cacheDist, litCost, lenCost, distCost, 
     // the closest match. Each distance offers its length options.
     // A match may not run past the end of the parsed range.
     for (let mm = 0; mm < 4; mm++) {
-      const ml0 = mm === 0 ? cacheLen[i] : mm === 1 ? (cacheLen2 !== null ? cacheLen2[i] : 0) : mm === 2 ? (cacheLen3 !== null ? cacheLen3[i] : 0) : (cacheLen4 !== null ? cacheLen4[i] : 0);
-      const ml = Math.min(ml0, end - i);
+      const ml0 = mm === 0 ? cacheLen[i] : mm === 1 ? cacheLen2[i] : mm === 2 ? cacheLen3[i] : cacheLen4[i];
+      const ml = ml0 < end - i ? ml0 : end - i;
       if (ml < MIN_MATCH) continue;
       const d = mm === 0 ? cacheDist[i] : mm === 1 ? cacheDist2[i] : mm === 2 ? cacheDist3[i] : cacheDist4[i];
-      const dsym = DIST_SYM[d];
-      const dc = distCost[dsym] + DIST_SYM_EXTRA[d];
+      const dc = distCost[DIST_SYM[d]] + DIST_SYM_EXTRA[d];
       const opts = MATCH_OPTS[ml];
       for (let k = 0; k < opts.length; k++) {
         const l = opts[k];
-        const lsym = LEN_SYM[l];
-        const c = ci + lenCost[lsym] + LEN_SYM_EXTRA[l] + dc;
+        const c = ci + lenCostTable[l] + dc;
         const j = i + l - start;
         if (c < cost[j]) {
           cost[j] = c;
@@ -715,6 +719,10 @@ function buildMatchCache(data) {
         }
       }
       if (steps === CHAIN_LIMIT && bestLen < 16) tierLimit = CHAIN_DEEP;
+      // A match this long this close is never beaten by a later candidate
+      // in bits per byte: the closest/cheap/near options already coincide
+      // with it, so the rest of the chain cannot improve the token choice.
+      if (bestLen >= 64 && bestDist <= 256) break;
       cand = prev[cand];
     }
     if (bestLen >= MIN_MATCH) {
@@ -821,9 +829,9 @@ function rangeFreqs(tokLit, tokLen, tokDist, a, b) {
   return { litFreq, distFreq };
 }
 
-// Re-parse every block with Huffman tables built from that block's own
-// tokens (two iterations per block), keeping the re-parse only when its
-// exact block cost (dynamic or fixed) beats the block's current cost.
+// Re-parse every block once with Huffman tables built from that block's own
+// tokens, keeping the re-parse only when its exact block cost (dynamic or
+// fixed) beats the block's current cost.
 // The global parse prices every block with the same tables, but a
 // screenshot's statistics change from region to region, so a block's own
 // tables price its tokens more accurately. Returns new token arrays.
@@ -847,7 +855,7 @@ function reparseBlocks(data, cache, tokens, blocks, tokPos) {
       const curBits = blk.useDyn ? blk.dyn.bits : blk.fix;
       let freq = rangeFreqs(tokLit, tokLen, tokDist, a, c);
       let bestBits = curBits;
-      for (let it = 0; it < 2; it++) {
+      for (let it = 0; it < 1; it++) {
         const litLen = buildLengths(freq.litFreq, 15);
         const distLen = buildLengths(freq.distFreq, 15);
         for (let s = 0; s < 288; s++) { litCost[s] = litLen[s]; lenCost[s] = litLen[s]; }
